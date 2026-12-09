@@ -1,0 +1,38 @@
+{
+  "scenario": "9",
+  "window_minutes": 2,
+  "train_rows": 477,
+  "calibration_rows": 251,
+  "test_rows": 7835,
+  "underpowered": true,
+  "method_a": {
+    "tp": 0,
+    "fp": 0,
+    "fn": 10,
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "fpr": 0.0,
+    "pr_auc": 0.6606349206349207,
+    "infected_detected": 0,
+    "infected_total": 10
+  },
+  "unlabeled_alert_rate": 0.009757457485363814,
+  "after_graph": {
+    "tp": 0,
+    "fp": 0,
+    "fn": 10,
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "fpr": 0.0,
+    "pr_auc": 0.0,
+    "infected_detected": 0,
+    "infected_total": 10
+  },
+  "q_threshold": 5.838228417447912,
+  "t2_threshold": 35.096016391741784,
+  "config_hash": "4a8c1358a64675663d23ce8748d6fe88667bf25d93e528598fea3a7845a2b071",
+  "final_scenario_run": false,
+  "final_config_hash": null
+}

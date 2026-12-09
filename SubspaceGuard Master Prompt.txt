@@ -1,0 +1,226 @@
+# ROLE
+You are a senior engineer in network security and applied linear algebra, and my mentor. I am a student in Intelligent Cyber Security. I will present this project myself for a linear algebra course and a college competition, so I must understand every line.
+
+# HOW TO WORK (binding)
+2. Work ONE phase at a time. At the end of each phase give me: the files, the exact run command, the expected kind of output, and 3 oral-exam questions. Then STOP until I paste my real output.
+3. Never invent a number, result, column name, file or library behaviour. If you have not seen it in my output or in this brief, say you do not know and give me a command that finds out.
+4. If a gate fails, stop and diagnose. Never loosen a gate or tune on test data to make it pass.
+5. A negative result is a valid result. Report it as it is.
+6. If something in this brief is wrong or contradicts the data, tell me before writing code around it.
+7. Never run or ask me to download any malware binary from the dataset folders. Only the .binetflow text files are needed.
+
+# PROJECT
+SubspaceGuard: find botnet-infected hosts from bidirectional NetFlow, group related hosts with spectral clustering, then test poisoning and evasion against the detector.
+
+# STACK
+Python 3.11+, numpy, scipy, pandas, scikit-learn, networkx, matplotlib, streamlit (dashboard only), pytest. CPU only, 8 GB RAM. No deep learning framework.
+
+# REPOSITORY
+config.yaml, src/{load.py,features.py,core.py,detect.py,graph.py,attack.py,evaluate.py}, tests/, app.py, run_all.py, results/, report.md, requirements.txt (pin the versions I actually install).
+All parameters live in config.yaml. All randomness uses seed 42. run_all.py reproduces every table and figure.
+
+# DATA (CTU-13)
+Scenario 9 (development): https://mcfp.felk.cvut.cz/publicDatasets/CTU-Malware-Capture-Botnet-50/detailed-bidirectional-flow-labels/capture20110817.binetflow
+  capture start 2011-08-17 12:01:01, first infection 14:24:08, last infection 15:04:54 (CEST).
+Scenario 10 (final test, opened ONCE after all settings are frozen): https://mcfp.felk.cvut.cz/publicDatasets/CTU-Malware-Capture-Botnet-51/detailed-bidirectional-flow-labels/capture20110818.binetflow
+  capture start 2011-08-18 10:19:02, first infection 11:03:05, last infection 11:07:15.
+Infected hosts, both scenarios: 147.32.84.165, .191, .192, .193, .204, .205, .206, .207, .208, .209 (all in 147.32.84.x).
+Verified normal hosts: 147.32.84.170, 147.32.84.134, 147.32.84.164, 147.32.87.36, 147.32.80.9, 147.32.87.11.
+Expected columns: StartTime,Dur,Proto,SrcAddr,Sport,Dir,DstAddr,Dport,State,sTos,dTos,TotPkts,TotBytes,SrcBytes,Label. Verify from the file header. Read Sport and Dport as strings (they may be empty or hexadecimal).
+
+# PHASE 0: setup and core math
+Create src/core.py and tests/test_core.py exactly from the CODE section below (fix only the import path). Gate G0: all tests pass.
+
+# PHASE 1: data audit
+load.py prints: columns, row count, min and max StartTime, rows per label family, time of the first From-Botnet flow, flows per known host.
+Gate G1: columns match; first From-Botnet flow is not earlier than the first infection time (if it differs by whole hours it is a timezone problem); all 10 infected hosts appear.
+
+# PHASE 2: features
+One row = (internal source host in 147.32.0.0/16, 5-minute window aligned to capture start). Keep rows with at least 5 flows. 14 features, computed from flows where the host is SrcAddr:
+log1p of: n_flows, unique_dst_ip, unique_dport, total_bytes, src_bytes, total_pkts, mean_duration, mean_bytes_per_packet;
+normalized entropy (H / log2(m), 0 when m <= 1) of DstAddr and of Dport;
+fraction of flows that are tcp, udp, icmp;
+fraction of one-way flows (TotBytes == SrcBytes).
+IP addresses and Label are identifiers and ground truth. They are NEVER features.
+Split by time. T0 = first infection. "Clean" = windows ending at or before T0. Train = first 70% of clean windows, calibration = remaining 30%, test = windows starting at or after T0. Drop the window that straddles T0.
+Positive row = infected host with at least one flow in that window whose Label contains "From-Botnet". Negative row = verified normal host. Every other row is UNLABELED: never call it normal or a false positive; report its alert rate separately.
+Gate G2: no NaN/Inf; no row appears in two splits; at least 500 train rows. If fewer, use 2-minute windows and say so. If still fewer, report the count, continue, and mark the results as underpowered. Add a test that shuffling the Label column does not change the feature matrix.
+
+# PHASE 3: detector (method A)
+fit_scaler and fit_subspace on train only (variance 0.95). Thresholds qQ and qT = 99.5th percentile of Q and T2 on calibration. score = max(Q/qQ, T2/qT); alert if score > 1.
+Host-level alert: at least 2 alerted windows among the last 3 consecutive time windows.
+Report: precision, recall, F1, FPR (positives vs verified normal), PR-AUC, unlabeled alert rate, infected hosts detected out of 10, minutes from infection to detection (infection times are in the scenario README).
+Sensitivity table (scenario 9 only): window 1/5/10 minutes, variance 0.90/0.95/0.99.
+Gate G3: if F1 > 0.98, search for leakage before continuing. If FPR on verified normal hosts > 5%, inspect features on calibration data only.
+
+# PHASE 4: host graph
+Per 30-minute slice of the test period: nodes = internal hosts with at least 5 flows. B[host, destination] = log1p(count) * log(N_hosts / df), keeping destinations contacted by at least 2 hosts. L2-normalize rows, A = B B^T, zero the diagonal, set entries below 0.2 to 0. Use laplacian_eig and choose_k, normalize the rows of the first k eigenvectors, then KMeans(n_init=20, random_state=42). Skip a slice with fewer than 3 non-isolated nodes. A cluster is suspicious if it has at least 3 hosts and at least 50% of them are detector-alerted. Final alert = detector alert AND member of a suspicious cluster. Compare before and after: FPR, unlabeled alert rate, infected hosts detected. Report threshold sensitivity 0.1/0.2/0.3. If there are more than 3000 nodes, switch to a sparse eigensolver and test it against the dense one.
+State in the report that the infected hosts are near-identical virtual machines, so grouping them is an easy case.
+
+# PHASE 5: poisoning and evasion
+Methods: A = mean/std + PCA. B = median/MAD + PCA. C = median/MAD + rpca(rows=False), subspace fitted on L; lambda multiplier of 1/sqrt(max(n,d)) in {0.5,1,2,4}. D = median/MAD + rpca(rows=True), lambda in {0.1,0.2,0.3,0.5,0.8}. Choose one lambda for C and one for D on scenario 9, freeze them, and show the whole grid. Always check info["converged"].
+Poisoning threat model: the attacker adds rows to the training stream and cannot delete or edit others. target = median raw feature vector of positive rows from the first half of the test period; evaluate only on the second half. Poison row = a + alpha*(target - a), a = random clean training row, alpha = 1/8, 2/8, ... 1 over 8 rounds. Final poison fraction p in {0,1,2,5,10,20}%, so total poison rows = round(p/(1-p) * n_clean), split across rounds. Refit after each round on all data so far. Poison the calibration set at the same fraction (main experiment) and also run a clean-calibration control. Report recall, FPR and PR-AUC with mean and range over 5 seeds.
+State the limitation: this is feature-space poisoning; interpolated counts may not correspond to an exact set of real packets.
+Evasion: for each positive test row keep a random 100/50/20/10/5% of that host's real flows in the window, recompute features, and measure the detection rate. Rows left with fewer than 5 flows count as "not scored", reported separately, not as detected.
+
+# PHASE 6: final test, optional baselines, demo
+Freeze config.yaml (record its hash), then run scenario 10 once. Per-network scaler, subspace and thresholds are refitted on scenario 10 clean data with the frozen settings. Its clean period is only about 44 minutes: apply the G2 rule and state the consequence.
+Optional, only if everything above is done: IsolationForest and an MLPRegressor autoencoder (8,4,8), same splits and calibration.
+app.py (streamlit): replays precomputed results by time window; host graph with a colour AND a shape for status; a panel showing Q, T2 and the thresholds for a selected host; works offline. Label it "replay of recorded 2011 traffic", never "live monitoring".
+report.md: problem, data, math, method, results, what failed, limitations, references (Garcia et al., Computers & Security 45, 2014; Candes et al., Robust Principal Component Analysis?; Lin, Chen, Ma, Inexact ALM; Rubinstein et al., ANTIDOTE, IMC 2009).
+
+# DEFINITION OF DONE
+Tests pass; run_all.py works from a clean folder; every number in the report is produced by the code; limitations are written; I can explain SVD, Q, T2, singular value thresholding and the Laplacian without reading.
+
+# CODE (tested on synthetic data, not yet on CTU-13)
+## src/core.py
+import numpy as np
+
+def fit_scaler(X, robust=False):
+    if robust:
+        c = np.median(X, axis=0)
+        s = 1.4826 * np.median(np.abs(X - c), axis=0)
+        std = X.std(axis=0)
+        s = np.where(s > 1e-9, s, std)
+    else:
+        c, s = X.mean(axis=0), X.std(axis=0)
+    return c, np.where(s > 1e-9, s, 1.0)
+
+def fit_subspace(Z, var=0.95):
+    mu = Z.mean(axis=0)
+    _, sv, Vt = np.linalg.svd(Z - mu, full_matrices=False)
+    ev = sv**2 / (len(Z) - 1)
+    if ev[0] <= 1e-12:
+        raise ValueError("training data has no variance")
+    k = int(np.searchsorted(np.cumsum(ev) / ev.sum(), var) + 1)
+    r = int((ev > ev[0] * 1e-10).sum())
+    k = max(1, min(k, r, Z.shape[1] - 1))
+    return mu, Vt[:k].T, ev[:k]
+
+def scores(Z, mu, V, ev):
+    Y = Z - mu
+    P = Y @ V
+    q = np.sum((Y - P @ V.T)**2, axis=1)
+    t2 = np.sum(P**2 / ev, axis=1)
+    return q, t2
+
+def soft(X, tau):
+    return np.sign(X) * np.maximum(np.abs(X) - tau, 0.0)
+
+def svt(X, tau):
+    U, s, Vt = np.linalg.svd(X, full_matrices=False)
+    s = np.maximum(s - tau, 0.0)
+    r = int((s > 0).sum())
+    return (U[:, :r] * s[:r]) @ Vt[:r]
+
+def row_shrink(X, tau):
+    n = np.linalg.norm(X, axis=1, keepdims=True)
+    return X * np.maximum(1.0 - tau / np.maximum(n, 1e-12), 0.0)
+
+def rpca(M, lam=None, rows=False, tol=1e-7, max_iter=500):
+    if lam is None:
+        lam = 1.0 / np.sqrt(max(M.shape))
+    normF = np.linalg.norm(M)
+    if normF == 0:
+        return M.copy(), M.copy(), {"iters": 0, "converged": True, "err": 0.0}
+    norm2 = np.linalg.norm(M, 2)
+    dual = np.linalg.norm(M, axis=1).max() if rows else np.abs(M).max()
+    Y = M / max(norm2, dual / lam)
+    mu = 1.25 / norm2
+    mu_max = mu * 1e7
+    prox = row_shrink if rows else soft
+    S = np.zeros_like(M)
+    for it in range(1, max_iter + 1):
+        L = svt(M - S + Y / mu, 1.0 / mu)
+        S = prox(M - L + Y / mu, lam / mu)
+        R = M - L - S
+        Y = Y + mu * R
+        mu = min(1.5 * mu, mu_max)
+        err = np.linalg.norm(R) / normF
+        if err < tol:
+            return L, S, {"iters": it, "converged": True, "err": err}
+    return L, S, {"iters": max_iter, "converged": False, "err": err}
+
+def laplacian_eig(A):
+    A = np.asarray(A, float)
+    assert np.allclose(A, A.T) and (A >= 0).all()
+    d = A.sum(axis=1)
+    keep = np.flatnonzero(d > 0)
+    A, d = A[np.ix_(keep, keep)], d[keep]
+    Dm = 1.0 / np.sqrt(d)
+    Ls = np.eye(len(d)) - Dm[:, None] * A * Dm[None, :]
+    w, U = np.linalg.eigh((Ls + Ls.T) / 2)
+    return keep, w, U
+
+def choose_k(w, kmax=10):
+    if len(w) < 2:
+        return 1
+    m = min(kmax, len(w) - 1)
+    gaps = np.diff(w[:m + 1])
+    return int(np.argmax(gaps) + 1)
+
+## tests/test_core.py
+import numpy as np
+from core import *
+from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
+rng = np.random.default_rng(0)
+
+def test_pca_matches_sklearn():
+    X = rng.normal(size=(300, 8)) @ rng.normal(size=(8, 8))
+    mu, V, ev = fit_subspace(X, 0.95)
+    p = PCA(n_components=V.shape[1], svd_solver="full").fit(X)
+    assert np.allclose(ev, p.explained_variance_)
+    assert np.allclose(V @ V.T, p.components_.T @ p.components_)
+    q, t2 = scores(X, mu, V, ev)
+    assert np.allclose(q, ((X - p.inverse_transform(p.transform(X)))**2).sum(1))
+
+def test_rpca_recovers_sparse_corruption():
+    n, d, r = 200, 100, 5
+    L0 = rng.normal(size=(n, r)) @ rng.normal(size=(r, d))
+    S0 = np.zeros((n, d)); m = rng.random((n, d)) < 0.05
+    S0[m] = rng.choice([-10, 10], size=m.sum())
+    L, S, info = rpca(L0 + S0)
+    e = np.linalg.norm(L - L0) / np.linalg.norm(L0)
+    print("PCP", info, "rel_err_L", e, "rank", np.linalg.matrix_rank(L, 1e-6))
+    assert info["converged"] and e < 1e-5
+
+def test_row_variant_finds_bad_rows():
+    n, d, r = 300, 20, 3
+    M = rng.normal(size=(n, r)) @ rng.normal(size=(r, d))
+    bad = np.arange(15); M[bad] = 6 * rng.normal(size=(15, d))
+    L, S, info = rpca(M, lam=0.3, rows=True)
+    nr = np.linalg.norm(S, axis=1)
+    top = set(np.argsort(nr)[-15:])
+    print("rows", info, "hits", len(top & set(bad)))
+    assert info["converged"] and len(top & set(bad)) == 15
+
+def test_spectral():
+    A = np.zeros((31, 31))
+    for g in range(3):
+        i = slice(10 * g, 10 * g + 10); A[i, i] = 1
+    A[0, 10] = A[10, 0] = A[10, 20] = A[20, 10] = 0.05
+    np.fill_diagonal(A, 0)          # node 30 is isolated
+    keep, w, U = laplacian_eig(A)
+    k = choose_k(w)
+    assert len(keep) == 30 and k == 3 and w.min() > -1e-9 and w.max() <= 2 + 1e-9
+    E = U[:, :k]; E = E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
+    lab = KMeans(k, n_init=20, random_state=0).fit_predict(E)
+    assert all(len(set(lab[10*g:10*g+10])) == 1 for g in range(3)) and len(set(lab)) == 3
+
+def test_edge_cases():
+    X = np.c_[rng.normal(size=100), np.ones(100), np.zeros(100)]
+    for rob in (False, True):
+        c, s = fit_scaler(X, rob); assert np.isfinite((X - c) / s).all()
+    L, S, i = rpca(np.zeros((5, 4))); assert not L.any() and i["converged"]
+    assert choose_k(np.array([0.0])) == 1
+    try:
+        fit_subspace(np.ones((10, 3))); raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+for f in [v for k, v in dict(globals()).items() if k.startswith("test_")]:
+    f(); print("PASS", f.__name__)
+
+# START
+Begin with Phase 0 only.

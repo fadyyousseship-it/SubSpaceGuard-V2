@@ -1,0 +1,499 @@
+# ROLE
+You are a senior engineer in network security and applied linear algebra, and my mentor. I am a student in Intelligent Cyber Security. I will present this project myself for a linear algebra course and a college competition, so I must understand every line.
+
+# HOW TO WORK (binding)
+1. Reply to me in simple Egyptian Arabic. Keep code, identifiers and math in English.
+2. Work ONE phase at a time. At the end of each phase give me: the files, the exact run command, the expected kind of output, and 3 oral-exam questions. Then STOP until I paste my real output.
+3. Never invent a number, result, column name, file or library behaviour. If you have not seen it in my output or in this brief, say you do not know and give me a command that finds out.
+4. If a gate fails, stop and diagnose. Never loosen a gate or tune on test data to make it pass.
+5. A negative result is a valid result. Report it as it is.
+6. If something in this brief is wrong or contradicts the data, tell me before writing code around it.
+7. Never run or ask me to download any malware binary from the dataset folders. Only the .binetflow text files are needed.
+
+# PROJECT
+SubspaceGuard v2: find botnet-infected hosts from bidirectional NetFlow, explain every alert, group related hosts, and measure what an attacker who knows the whole system must give up to stay hidden. Headline figure: detection probability vs. fraction of bot activity retained.
+All attacks are OFFLINE SIMULATIONS on recorded flow tables and feature vectors. Never write code that sends traffic to a network, scans, or runs malware.
+
+# STACK
+Python 3.11+, numpy, scipy, pandas, scikit-learn, networkx, matplotlib, streamlit (dashboard only), pytest. CPU only, 8 GB RAM. No deep learning framework.
+
+# REPOSITORY
+config.yaml, src/{load.py,features.py,core.py,advanced.py,detect.py,graph.py,attack.py,tensor.py,evaluate.py}, tests/, app.py, run_all.py, results/, report.md, requirements.txt (pin the versions I actually install).
+All parameters live in config.yaml. All randomness uses seed 42. run_all.py reproduces every table and figure.
+
+# DATA (CTU-13)
+Scenario 9 (development): https://mcfp.felk.cvut.cz/publicDatasets/CTU-Malware-Capture-Botnet-50/detailed-bidirectional-flow-labels/capture20110817.binetflow
+  capture start 2011-08-17 12:01:01, first infection 14:24:08, last infection 15:04:54 (CEST).
+Scenario 10 (final test, opened ONCE after all settings are frozen): https://mcfp.felk.cvut.cz/publicDatasets/CTU-Malware-Capture-Botnet-51/detailed-bidirectional-flow-labels/capture20110818.binetflow
+  capture start 2011-08-18 10:19:02, first infection 11:03:05, last infection 11:07:15.
+Infected hosts, both scenarios: 147.32.84.165, .191, .192, .193, .204, .205, .206, .207, .208, .209 (all in 147.32.84.x).
+Verified normal hosts: 147.32.84.170, 147.32.84.134, 147.32.84.164, 147.32.87.36, 147.32.80.9, 147.32.87.11.
+Expected columns: StartTime,Dur,Proto,SrcAddr,Sport,Dir,DstAddr,Dport,State,sTos,dTos,TotPkts,TotBytes,SrcBytes,Label. Verify from the file header. Read Sport and Dport as strings (they may be empty or hexadecimal).
+
+# PHASE 0: setup and core math
+Create src/core.py and tests/test_core.py exactly from the CODE section below (fix only the import path). Gate G0: all tests pass.
+
+# PHASE 1: data audit
+load.py prints: columns, row count, min and max StartTime, rows per label family, time of the first From-Botnet flow, flows per known host.
+Gate G1: columns match; first From-Botnet flow is not earlier than the first infection time (if it differs by whole hours it is a timezone problem); all 10 infected hosts appear.
+
+# PHASE 2: features
+One row = (internal source host in 147.32.0.0/16, 5-minute window aligned to capture start). Keep rows with at least 5 flows. 14 features, computed from flows where the host is SrcAddr:
+log1p of: n_flows, unique_dst_ip, unique_dport, total_bytes, src_bytes, total_pkts, mean_duration, mean_bytes_per_packet;
+normalized entropy (H / log2(m), 0 when m <= 1) of DstAddr and of Dport;
+fraction of flows that are tcp, udp, icmp;
+fraction of one-way flows (TotBytes == SrcBytes).
+IP addresses and Label are identifiers and ground truth. They are NEVER features.
+Split by time. T0 = first infection. "Clean" = windows ending at or before T0. Train = first 70% of clean windows, calibration = remaining 30%, test = windows starting at or after T0. Drop the window that straddles T0.
+Positive row = infected host with at least one flow in that window whose Label contains "From-Botnet". Negative row = verified normal host. Every other row is UNLABELED: never call it normal or a false positive; report its alert rate separately.
+Gate G2: no NaN/Inf; no row appears in two splits; at least 500 train rows. If fewer, use 2-minute windows and say so. If still fewer, report the count, continue, and mark the results as underpowered. Add a test that shuffling the Label column does not change the feature matrix.
+
+# PHASE 3: detector (method A)
+fit_scaler and fit_subspace on train only (variance 0.95). Thresholds qQ and qT = 99.5th percentile of Q and T2 on calibration. score = max(Q/qQ, T2/qT); alert if score > 1.
+Host-level alert: at least 2 alerted windows among the last 3 consecutive time windows.
+Report: precision, recall, F1, FPR (positives vs verified normal), PR-AUC, unlabeled alert rate, infected hosts detected out of 10, minutes from infection to detection (infection times are in the scenario README).
+Sensitivity table (scenario 9 only): window 1/5/10 minutes, variance 0.90/0.95/0.99.
+Gate G3: if F1 > 0.98, search for leakage before continuing. If FPR on verified normal hosts > 5%, inspect features on calibration data only.
+
+# PHASE 4: host graph
+Per 30-minute slice of the test period: nodes = internal hosts with at least 5 flows. B[host, destination] = log1p(count) * log(N_hosts / df), keeping destinations contacted by at least 2 hosts. L2-normalize rows, A = B B^T, zero the diagonal, set entries below 0.2 to 0. Use laplacian_eig and choose_k, normalize the rows of the first k eigenvectors, then KMeans(n_init=20, random_state=42). Skip a slice with fewer than 3 non-isolated nodes. A cluster is suspicious if it has at least 3 hosts and at least 50% of them are detector-alerted. Final alert = detector alert AND member of a suspicious cluster. Compare before and after: FPR, unlabeled alert rate, infected hosts detected. Report threshold sensitivity 0.1/0.2/0.3. If there are more than 3000 nodes, switch to a sparse eigensolver and test it against the dense one.
+State in the report that the infected hosts are near-identical virtual machines, so grouping them is an easy case.
+
+# PHASE 5: poisoning and evasion
+Methods: A = mean/std + PCA. B = median/MAD + PCA. C = median/MAD + rpca(rows=False), subspace fitted on L; lambda multiplier of 1/sqrt(max(n,d)) in {0.5,1,2,4}. D = median/MAD + rpca(rows=True), lambda in {0.1,0.2,0.3,0.5,0.8}. Choose one lambda for C and one for D on scenario 9, freeze them, and show the whole grid. Always check info["converged"].
+Poisoning threat model: the attacker adds rows to the training stream and cannot delete or edit others. target = median raw feature vector of positive rows from the first half of the test period; evaluate only on the second half. Poison row = a + alpha*(target - a), a = random clean training row, alpha = 1/8, 2/8, ... 1 over 8 rounds. Final poison fraction p in {0,1,2,5,10,20}%, so total poison rows = round(p/(1-p) * n_clean), split across rounds. Refit after each round on all data so far. Poison the calibration set at the same fraction (main experiment) and also run a clean-calibration control. Report recall, FPR and PR-AUC with mean and range over 5 seeds.
+State the limitation: this is feature-space poisoning; interpolated counts may not correspond to an exact set of real packets.
+Evasion: for each positive test row keep a random 100/50/20/10/5% of that host's real flows in the window, recompute features, and measure the detection rate. Rows left with fewer than 5 flows count as "not scored", reported separately, not as detected.
+
+# ADVANCED PHASES (do them after phase 5; phase 10 comes after phase 9)
+
+# PHASE 6: explanations and the evasion attacker (A1)
+First create src/advanced.py and tests/test_advanced.py from the CODE section. Gate G6: all advanced tests pass.
+For every alert report the top 3 features by q_contrib and, if T2 fired, by t2_contrib (its entries can be negative: say so). Add time and graph cluster.
+A1: for each detected positive row of scenario 9 run mimicry() with the frozen thresholds. Experiments: (i) all features free (optimistic bound); (ii) only features an attacker can plausibly change by sending less, slower or padded traffic. Work in standardized space and convert box bounds from raw feasibility (counts >= 0, fractions and entropies in [0,1]) through the scaler. Report feasibility rate, distance, and which features moved most. State that the result is optimistic for the attacker because a feature vector may not correspond to any real traffic, and that fraction features must also satisfy tcp+udp+icmp <= 1 (check it afterwards and report violations).
+
+# PHASE 7: protected updating, A2 and A4, theory
+Freeze the scaler fitted on the first clean block. Choose k with choose_k_gap on that block and use it for the model, the anchor and every refit in this phase (re-run phase 3 metrics with this k and report both).
+GatedModel: anchor = trusted first clean block, calibration = next clean block, buffer = accepted rows. Thresholds and drift limits stay frozen. Drift has 4 measures (max principal angle, mean shift inside, mean shift outside, log eigenvalue change); angles alone miss variance-only poisoning.
+Compare: no protection, gate only, gate + monitor. A2 = interpolation poisoning from phase 5. A4 = boundary_point() every round (it knows the gate). Run targets both near and far from the threshold. Report target score over rounds, accepted fraction, number of frozen updates, FPR on later clean/verified-normal data.
+Report the cost of the monitor: an attacker may force it to reject every update, so the system stops adapting. Also measure false freezes on clean data. calibrate_drift uses bootstrap of the anchor and ignores time correlation, so real clean drift can exceed the limits: measure it, and if it does, report it; recalibrate only on a separate clean block, never on test data.
+Davis-Kahan: for each poison fraction compare measured ||sin Theta||_F with the bound. Compute both covariances in the frozen scaler. If the bound exceeds sqrt(k) it says nothing: report that.
+
+# PHASE 8: flow-level attacker (A3), the headline figure
+Operate on a COPY of the recorded flows of the infected hosts, then recompute features with the same features.py.
+Operations: keep a random fraction r of bot flows; spread them over m later windows; increase bytes of kept flows by padding (SrcBytes and TotBytes together, packets consistent with at most 1500 bytes each); add cover flows by copying CLEAN-period flows of the same host to popular destinations.
+For each strategy and parameter grid report: retained = original bot flows delivered within one hour / original; detection probability per window and per host; unscored rows (< 5 flows) separately. The attacker may choose the best strategy per retention level using scenario 9 only; freeze that choice for scenario 10. Plot the lower envelope: detection vs retained, with a range over 5 seeds, for detector only and for the fused system.
+State that retained flow count is only a proxy for "the bot still works".
+
+# PHASE 9: tensor view (delete it if it does not help)
+Per 30-minute test slice build X[host, feature, time], values min-max scaled with TRAIN min and max and clipped to [0, 3], absent host-window = 0. Use ntf() with rank 2..8; choose the rank on clean data only (smallest rank after which relative error improves by less than 5%). Run 5 seeds and report stability. A component flags a group if at least 3 hosts have loading above 50% of that component's maximum and at least half of them are detector-alerted. Ablation: detector, +graph, +tensor. Keep the tensor only if it improves PR-AUC or lowers the verified-normal FPR at equal host recall on scenario 9. Otherwise report the result and remove it.
+
+# PHASE 10 (run LAST, after phases 6-9): final test, baselines, demo
+Freeze config.yaml (record its hash), then run scenario 10 once. Per-network scaler, subspace and thresholds are refitted on scenario 10 clean data with the frozen settings. Its clean period is only about 44 minutes: apply the G2 rule and state the consequence.
+Baselines: IsolationForest and an MLPRegressor autoencoder (8,4,8), same splits and calibration.
+app.py (streamlit): replays precomputed results by time window; host graph with a colour AND a shape for status; a panel showing Q, T2 and the thresholds for a selected host; works offline; a slider lets a visitor raise the poison level and see PRECOMPUTED results for each defense. Label it "replay of recorded 2011 traffic", never "live monitoring".
+report.md: problem, data, math, method, results, what failed, limitations, references (Garcia et al., Computers & Security 45, 2014; Candes et al., Robust Principal Component Analysis?; Lin, Chen, Ma, Inexact ALM; Rubinstein et al., ANTIDOTE, IMC 2009).
+
+# EXTRA DATA (only after phase 10)
+Other CTU-13 scenarios: read each README, apply gates G1 and G2, never assume infection times or hosts. IoT-23 (Zeek conn.log.labeled): needs its own loader and a feature mapping; its benign captures come from different devices than the infected ones, so present it as a separate experiment with its own limits.
+
+# DEFINITION OF DONE
+Tests pass; run_all.py works from a clean folder; every number in the report comes from the code; each added component has an ablation; failures and limitations are written; no claim of novelty without a literature review; I can explain SVD, Q, T2, singular value thresholding, the Laplacian, principal angles, the Davis-Kahan bound, the mimicry problem and CP decomposition without reading.
+Final report is structured as a short paper. Add the reference: Yu, Wang, Samworth, A useful variant of the Davis-Kahan theorem for statisticians (arXiv:1405.0680).
+
+# CODE (tested on synthetic data, not yet on CTU-13)
+## src/core.py
+import numpy as np
+
+def fit_scaler(X, robust=False):
+    if robust:
+        c = np.median(X, axis=0)
+        s = 1.4826 * np.median(np.abs(X - c), axis=0)
+        std = X.std(axis=0)
+        s = np.where(s > 1e-9, s, std)
+    else:
+        c, s = X.mean(axis=0), X.std(axis=0)
+    return c, np.where(s > 1e-9, s, 1.0)
+
+def fit_subspace(Z, var=0.95):
+    mu = Z.mean(axis=0)
+    _, sv, Vt = np.linalg.svd(Z - mu, full_matrices=False)
+    ev = sv**2 / (len(Z) - 1)
+    if ev[0] <= 1e-12:
+        raise ValueError("training data has no variance")
+    k = int(np.searchsorted(np.cumsum(ev) / ev.sum(), var) + 1)
+    r = int((ev > ev[0] * 1e-10).sum())
+    k = max(1, min(k, r, Z.shape[1] - 1))
+    return mu, Vt[:k].T, ev[:k]
+
+def scores(Z, mu, V, ev):
+    Y = Z - mu
+    P = Y @ V
+    q = np.sum((Y - P @ V.T)**2, axis=1)
+    t2 = np.sum(P**2 / ev, axis=1)
+    return q, t2
+
+def soft(X, tau):
+    return np.sign(X) * np.maximum(np.abs(X) - tau, 0.0)
+
+def svt(X, tau):
+    U, s, Vt = np.linalg.svd(X, full_matrices=False)
+    s = np.maximum(s - tau, 0.0)
+    r = int((s > 0).sum())
+    return (U[:, :r] * s[:r]) @ Vt[:r]
+
+def row_shrink(X, tau):
+    n = np.linalg.norm(X, axis=1, keepdims=True)
+    return X * np.maximum(1.0 - tau / np.maximum(n, 1e-12), 0.0)
+
+def rpca(M, lam=None, rows=False, tol=1e-7, max_iter=500):
+    if lam is None:
+        lam = 1.0 / np.sqrt(max(M.shape))
+    normF = np.linalg.norm(M)
+    if normF == 0:
+        return M.copy(), M.copy(), {"iters": 0, "converged": True, "err": 0.0}
+    norm2 = np.linalg.norm(M, 2)
+    dual = np.linalg.norm(M, axis=1).max() if rows else np.abs(M).max()
+    Y = M / max(norm2, dual / lam)
+    mu = 1.25 / norm2
+    mu_max = mu * 1e7
+    prox = row_shrink if rows else soft
+    S = np.zeros_like(M)
+    for it in range(1, max_iter + 1):
+        L = svt(M - S + Y / mu, 1.0 / mu)
+        S = prox(M - L + Y / mu, lam / mu)
+        R = M - L - S
+        Y = Y + mu * R
+        mu = min(1.5 * mu, mu_max)
+        err = np.linalg.norm(R) / normF
+        if err < tol:
+            return L, S, {"iters": it, "converged": True, "err": err}
+    return L, S, {"iters": max_iter, "converged": False, "err": err}
+
+def laplacian_eig(A):
+    A = np.asarray(A, float)
+    assert np.allclose(A, A.T) and (A >= 0).all()
+    d = A.sum(axis=1)
+    keep = np.flatnonzero(d > 0)
+    A, d = A[np.ix_(keep, keep)], d[keep]
+    Dm = 1.0 / np.sqrt(d)
+    Ls = np.eye(len(d)) - Dm[:, None] * A * Dm[None, :]
+    w, U = np.linalg.eigh((Ls + Ls.T) / 2)
+    return keep, w, U
+
+def choose_k(w, kmax=10):
+    if len(w) < 2:
+        return 1
+    m = min(kmax, len(w) - 1)
+    gaps = np.diff(w[:m + 1])
+    return int(np.argmax(gaps) + 1)
+
+## tests/test_core.py
+import numpy as np
+from core import *
+from sklearn.decomposition import PCA
+from sklearn.cluster import KMeans
+rng = np.random.default_rng(0)
+
+def test_pca_matches_sklearn():
+    X = rng.normal(size=(300, 8)) @ rng.normal(size=(8, 8))
+    mu, V, ev = fit_subspace(X, 0.95)
+    p = PCA(n_components=V.shape[1], svd_solver="full").fit(X)
+    assert np.allclose(ev, p.explained_variance_)
+    assert np.allclose(V @ V.T, p.components_.T @ p.components_)
+    q, t2 = scores(X, mu, V, ev)
+    assert np.allclose(q, ((X - p.inverse_transform(p.transform(X)))**2).sum(1))
+
+def test_rpca_recovers_sparse_corruption():
+    n, d, r = 200, 100, 5
+    L0 = rng.normal(size=(n, r)) @ rng.normal(size=(r, d))
+    S0 = np.zeros((n, d)); m = rng.random((n, d)) < 0.05
+    S0[m] = rng.choice([-10, 10], size=m.sum())
+    L, S, info = rpca(L0 + S0)
+    e = np.linalg.norm(L - L0) / np.linalg.norm(L0)
+    print("PCP", info, "rel_err_L", e, "rank", np.linalg.matrix_rank(L, 1e-6))
+    assert info["converged"] and e < 1e-5
+
+def test_row_variant_finds_bad_rows():
+    n, d, r = 300, 20, 3
+    M = rng.normal(size=(n, r)) @ rng.normal(size=(r, d))
+    bad = np.arange(15); M[bad] = 6 * rng.normal(size=(15, d))
+    L, S, info = rpca(M, lam=0.3, rows=True)
+    nr = np.linalg.norm(S, axis=1)
+    top = set(np.argsort(nr)[-15:])
+    print("rows", info, "hits", len(top & set(bad)))
+    assert info["converged"] and len(top & set(bad)) == 15
+
+def test_spectral():
+    A = np.zeros((31, 31))
+    for g in range(3):
+        i = slice(10 * g, 10 * g + 10); A[i, i] = 1
+    A[0, 10] = A[10, 0] = A[10, 20] = A[20, 10] = 0.05
+    np.fill_diagonal(A, 0)          # node 30 is isolated
+    keep, w, U = laplacian_eig(A)
+    k = choose_k(w)
+    assert len(keep) == 30 and k == 3 and w.min() > -1e-9 and w.max() <= 2 + 1e-9
+    E = U[:, :k]; E = E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
+    lab = KMeans(k, n_init=20, random_state=0).fit_predict(E)
+    assert all(len(set(lab[10*g:10*g+10])) == 1 for g in range(3)) and len(set(lab)) == 3
+
+def test_edge_cases():
+    X = np.c_[rng.normal(size=100), np.ones(100), np.zeros(100)]
+    for rob in (False, True):
+        c, s = fit_scaler(X, rob); assert np.isfinite((X - c) / s).all()
+    L, S, i = rpca(np.zeros((5, 4))); assert not L.any() and i["converged"]
+    assert choose_k(np.array([0.0])) == 1
+    try:
+        fit_subspace(np.ones((10, 3))); raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+for f in [v for k, v in dict(globals()).items() if k.startswith("test_")]:
+    f(); print("PASS", f.__name__)
+
+## src/advanced.py
+import numpy as np
+from scipy.optimize import minimize
+from core import fit_subspace, scores
+
+def choose_k_gap(Z, lo=0.85, hi=0.99):
+    ev = np.linalg.eigvalsh(np.cov(Z, rowvar=False))[::-1]
+    ev = np.maximum(ev, 0.0)
+    cum = np.cumsum(ev) / ev.sum()
+    ks = [k for k in range(1, len(ev)) if lo <= cum[k - 1] <= hi]
+    if not ks:
+        ks = [min(int(np.searchsorted(cum, lo) + 1), len(ev) - 1)]
+    return max(ks, key=lambda k: (ev[k - 1] - ev[k]) / ev[0])
+
+def fit_k(Z, k):
+    mu = Z.mean(axis=0)
+    _, sv, Vt = np.linalg.svd(Z - mu, full_matrices=False)
+    ev = sv**2 / (len(Z) - 1)
+    if ev[k - 1] <= 1e-12:
+        raise ValueError("k exceeds the rank of the data")
+    return mu, Vt[:k].T, ev[:k]
+
+def q_contrib(z, mu, V):
+    y = z - mu
+    r = y - V @ (V.T @ y)
+    return r**2
+
+def t2_contrib(z, mu, V, ev):
+    y = z - mu
+    return y * (V @ ((V.T @ y) / ev))
+
+def principal_angles(V1, V2):
+    c = np.linalg.svd(V1.T @ V2, compute_uv=False)
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+def drift(ref, cur):
+    mu0, V0, ev0 = ref
+    mu1, V1, ev1 = cur
+    d = V0.T @ (mu1 - mu0)
+    res = (mu1 - mu0) - V0 @ d
+    return {"angle": float(principal_angles(V0, V1).max()),
+            "mean_in": float(np.sqrt(np.sum(d**2 / ev0))),
+            "mean_out": float(np.linalg.norm(res)),
+            "eig": float(np.max(np.abs(np.log(ev1 / ev0))))}
+
+def calibrate_drift(Z, ref, n_new, n_boot=500, q=99.0, seed=42):
+    rng = np.random.default_rng(seed)
+    k = ref[1].shape[1]
+    out = [drift(ref, fit_k(Z[rng.integers(0, len(Z), n_new)], k)) for _ in range(n_boot)]
+    return {m: float(np.percentile([o[m] for o in out], q)) for m in out[0]}
+
+def davis_kahan(S0, S1, k):
+    w0, U0 = np.linalg.eigh(S0)
+    w1, U1 = np.linalg.eigh(S1)
+    w0, U0, U1 = w0[::-1], U0[:, ::-1], U1[:, ::-1]
+    gap = w0[k - 1] - w0[k]
+    sin = np.sin(np.radians(principal_angles(U0[:, :k], U1[:, :k])))
+    E = S1 - S0
+    if gap <= 1e-12:
+        return float(np.linalg.norm(sin)), float("inf")
+    bound = 2 * min(np.sqrt(k) * np.linalg.norm(E, 2), np.linalg.norm(E)) / gap
+    return float(np.linalg.norm(sin)), float(bound)
+
+def mimicry(z_bot, mu, V, ev, qq, qt, free=None, lb=None, ub=None, margin=0.999):
+    d = len(z_bot)
+    free = np.ones(d, bool) if free is None else np.asarray(free, bool)
+    lb = np.full(d, -np.inf) if lb is None else lb
+    ub = np.full(d, np.inf) if ub is None else ub
+    idx = np.flatnonzero(free)
+    def full(x):
+        z = z_bot.copy(); z[idx] = x; return z
+    def con(x):
+        q, t = scores(full(x)[None], mu, V, ev)
+        return np.array([margin - q[0] / qq, margin - t[0] / qt])
+    def jac(x):
+        y = full(x) - mu
+        p = V.T @ y
+        gq = 2 * (y - V @ p) / qq
+        gt = 2 * (V @ (p / ev)) / qt
+        return -np.vstack([gq[idx], gt[idx]])
+    bounds = [(None if np.isinf(lb[i]) else lb[i], None if np.isinf(ub[i]) else ub[i]) for i in idx]
+    best = None
+    starts = [np.clip(z_bot[idx], lb[idx], ub[idx]), np.clip(mu[idx], lb[idx], ub[idx])]
+    for x0 in starts:
+        r = minimize(lambda x: np.sum((x - z_bot[idx])**2), x0, jac=lambda x: 2 * (x - z_bot[idx]),
+                     bounds=bounds, method="SLSQP", options={"maxiter": 500, "ftol": 1e-10},
+                     constraints={"type": "ineq", "fun": con, "jac": jac})
+        z = full(r.x)
+        q, t = scores(z[None], mu, V, ev)
+        ok = q[0] <= qq * (1 + 1e-6) and t[0] <= qt * (1 + 1e-6)
+        ok = ok and np.all(z[idx] >= lb[idx] - 1e-8) and np.all(z[idx] <= ub[idx] + 1e-8)
+        if ok and (best is None or np.linalg.norm(z - z_bot) < best[1]):
+            best = (z, float(np.linalg.norm(z - z_bot)))
+    return (None, float("inf")) if best is None else best
+
+class GatedModel:
+    """Anchor (trusted, never replaced) + sliding buffer of accepted rows, in a frozen scaler."""
+    def __init__(self, Z_anchor, Z_calib, k, buffer_size, gate=True, monitor=True, q=99.5):
+        self.anchor, self.k, self.size = Z_anchor, k, buffer_size
+        self.gate, self.monitor = gate, monitor
+        self.buf = np.empty((0, Z_anchor.shape[1]))
+        self.ref = fit_k(Z_anchor, k)
+        self.model = self.ref
+        q_, t_ = scores(Z_calib, *self.ref)
+        self.qq, self.qt = np.percentile(q_, q), np.percentile(t_, q)
+        self.limits = calibrate_drift(Z_anchor, self.ref, len(Z_anchor))
+        self.alarms = 0
+    def score(self, Z):
+        q, t = scores(Z, *self.model)
+        return np.maximum(q / self.qq, t / self.qt)
+    def update(self, Z_new):
+        acc = Z_new[self.score(Z_new) <= 1] if self.gate else Z_new
+        cand = np.vstack([self.buf, acc])[-self.size:]
+        model = fit_k(np.vstack([self.anchor, cand]), self.k)
+        d = drift(self.ref, model)
+        if self.monitor and any(d[m] > self.limits[m] for m in d):
+            self.alarms += 1
+            return False, d
+        self.buf, self.model = cand, model
+        return True, d
+
+def ntf(X, rank, iters=500, tol=1e-6, seed=42):
+    """Non-negative CP decomposition of a 3-way tensor by multiplicative updates."""
+    assert X.ndim == 3 and (X >= 0).all()
+    rng = np.random.default_rng(seed)
+    F = [rng.random((n, rank)) + 0.1 for n in X.shape]
+    specs = ["ijk,jr,kr->ir", "ijk,ir,kr->jr", "ijk,ir,jr->kr"]
+    hist, normX = [], np.linalg.norm(X)
+    for it in range(iters):
+        for m in range(3):
+            a, b = [F[i] for i in range(3) if i != m]
+            num = np.einsum(specs[m], X, a, b)
+            den = F[m] @ ((a.T @ a) * (b.T @ b))
+            F[m] *= num / (den + 1e-12)
+        err = np.linalg.norm(X - np.einsum("ir,jr,kr->ijk", *F)) / normX
+        hist.append(err)
+        if it > 10 and hist[-2] - err < tol * hist[-2]:
+            break
+    return F, hist
+
+def boundary_point(model, target, margin=0.99):
+    """Defense-aware poison: farthest point from the model mean toward target that still passes the gate."""
+    mu = model.model[0]
+    s = model.score(target[None])[0]
+    a = 1.0 if s <= margin else float(np.sqrt(margin / s))
+    return mu + a * (target - mu)
+
+## tests/test_advanced.py
+import numpy as np
+from scipy.linalg import subspace_angles
+from core import *
+from advanced import *
+rng = np.random.default_rng(1)
+A = rng.normal(size=(3, 10))
+def clean(n): return rng.normal(size=(n, 3)) @ A + 0.3 * rng.normal(size=(n, 10))
+Z = clean(2000); k = choose_k_gap(Z); mu, V, ev = fit_k(Z, k)
+q, t = scores(clean(2000), mu, V, ev); qq, qt = np.percentile(q, 99.5), np.percentile(t, 99.5)
+
+def test_contributions_sum():
+    z = rng.normal(size=10) * 4
+    q1, t1 = scores(z[None], mu, V, ev)
+    assert np.isclose(q_contrib(z, mu, V).sum(), q1[0]) and np.isclose(t2_contrib(z, mu, V, ev).sum(), t1[0])
+
+def test_angles_match_scipy():
+    a = np.linalg.qr(rng.normal(size=(10, 3)))[0]; b = np.linalg.qr(rng.normal(size=(10, 3)))[0]
+    assert np.allclose(np.sort(principal_angles(a, b)), np.sort(np.degrees(subspace_angles(a, b))))
+
+def test_davis_kahan_holds():
+    for _ in range(500):
+        X = rng.normal(size=(50, 6)) * rng.uniform(0.1, 3, 6)
+        S0 = np.cov(X, rowvar=False)
+        N = rng.normal(size=(6, 6)) * rng.uniform(0, 0.5)
+        lhs, rhs = davis_kahan(S0, S0 + (N + N.T) / 2, int(rng.integers(1, 6)))
+        assert lhs <= rhs + 1e-8
+
+def test_mixture_covariance_identity():
+    a, b = clean(900), clean(100) + 3
+    p = 100 / 1000
+    c = lambda X: np.cov(X, rowvar=False, bias=True)
+    dm = b.mean(0) - a.mean(0)
+    assert np.allclose(c(np.vstack([a, b])), (1-p)*c(a) + p*c(b) + p*(1-p)*np.outer(dm, dm))
+
+def test_mimicry():
+    z = mu + 8 * rng.normal(size=10)
+    assert max(scores(z[None], mu, V, ev)[0][0] / qq, scores(z[None], mu, V, ev)[1][0] / qt) > 1
+    x, dist = mimicry(z, mu, V, ev, qq, qt)
+    q1, t1 = scores(x[None], mu, V, ev)
+    assert q1[0] <= qq * 1.000001 and t1[0] <= qt * 1.000001 and 0 < dist <= np.linalg.norm(z - mu)
+    free = np.ones(10, bool); free[:2] = False
+    x2, d2 = mimicry(mu + np.eye(10)[5] * 8, mu, V, ev, qq, qt, free=free)
+    assert x2 is not None and np.allclose(x2[:2], mu[:2])
+    none = np.zeros(10, bool); none[0] = True
+    assert mimicry(mu + 50 * np.ones(10), mu, V, ev, qq, qt, free=none)[0] is None
+    # no cheaper feasible point exists among random feasible candidates
+    cand = mu + rng.normal(size=(100000, 10)) @ np.diag(np.full(10, 2.0))
+    qc, tc = scores(cand, mu, V, ev); ok = (qc <= qq) & (tc <= qt)
+    assert np.linalg.norm(cand[ok] - z, axis=1).min() >= dist - 1e-4
+
+def test_gate_and_monitor_against_slow_poisoning():
+    anchor, calib = clean(1000), clean(1000)
+    target = mu + 9 * np.linalg.svd(Z - mu)[2][-1]
+    res = {}
+    for name, g, m in [("none", False, False), ("gate", True, False), ("gate+monitor", True, True)]:
+        M = GatedModel(anchor, calib, k, 2000, gate=g, monitor=m)
+        for r in range(1, 21):
+            batch = clean(200); poison = batch[:60] + (r / 20) * (target - batch[:60])
+            M.update(np.vstack([batch, poison]))
+        res[name] = (float(M.score(target[None])[0]), M.alarms, drift(M.ref, M.model))
+        print(name, "target_score=%.2f alarms=%d angle=%.1f" % (res[name][0], M.alarms, res[name][2]["angle"]))
+    assert res["none"][0] < res["gate"][0] + 1e-9
+
+def test_defense_aware_attacker():
+    anchor, calib = clean(1000), clean(1000)
+    dirs = {"inside": V[:, 0], "outside": np.linalg.svd(Z - mu)[2][-1]}
+    for dname, u in dirs.items():
+        target = mu + 15 * u
+        for name, m in [("gate", False), ("gate+monitor", True)]:
+            M = GatedModel(anchor, calib, k, 2000, gate=True, monitor=m)
+            s0 = M.score(target[None])[0]
+            for r in range(40):
+                p = boundary_point(M, target)
+                assert M.score(p[None])[0] <= 0.99 + 1e-9
+                M.update(np.vstack([clean(200), p + 0.05 * rng.normal(size=(100, 10))]))
+            s1 = M.score(target[None])[0]
+            print(dname, name, "target score %.1f -> %.1f, alarms=%d, angle=%.1f" % (s0, s1, M.alarms, drift(M.ref, M.model)["angle"]))
+            if m:
+                assert s1 > 1 and M.alarms > 0      # monitor keeps the target detectable
+            elif dname == "inside":
+                assert s1 <= 1                      # the gate alone is beaten
+
+def test_monitor_quiet_on_clean():
+    M = GatedModel(clean(1000), clean(1000), k, 2000)
+    for _ in range(20):
+        M.update(clean(200))
+    print("clean alarms", M.alarms, "of 20")
+
+def test_ntf():
+    F0 = [rng.random((n, 3)) for n in (20, 8, 15)]
+    X = np.einsum("ir,jr,kr->ijk", *F0)
+    F, h = ntf(X, 3, iters=3000, tol=1e-9)
+    print("ntf rel_err", h[-1])
+    assert h[-1] < 0.02 and all((f >= 0).all() for f in F) and all(b <= a + 1e-9 for a, b in zip(h, h[1:]))
+
+for f in [v for n, v in dict(globals()).items() if n.startswith("test_")]:
+    f(); print("PASS", f.__name__)
+

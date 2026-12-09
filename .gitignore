@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+results/*.png
+results/*.csv
+streamlit_app.pyc
+*.log
+.DS_Store
