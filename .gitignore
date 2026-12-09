@@ -7,3 +7,5 @@ results/*.csv
 streamlit_app.pyc
 *.log
 .DS_Store
+capture20110817.binetflow
+capture20110818.binetflow
